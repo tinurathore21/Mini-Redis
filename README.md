@@ -47,7 +47,7 @@ redis> DEL name
 ## Roadmap
 
 - [x] In-memory key-value storage
-- [ ] TCP server and networking
+- [X] TCP server and networking
 - [ ] Multiple client support
 - [ ] Key expiration (TTL)
 - [ ] Persistence
@@ -55,4 +55,5 @@ redis> DEL name
 
 ## Status
 
-Stage 1 completed. Currently under development.
+Stage 1 completed. 
+Stage 2 completed.Currently under development.
