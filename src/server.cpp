@@ -4,21 +4,37 @@
 #include <string>
 #include <sstream>
 #include <algorithm>
+#include <mutex>
+#include <thread>
+
+#include <cctype>
+#include <system_error>
+
 #include <winsock2.h>
 #include <ws2tcpip.h>
 
 using namespace std;
 
+// Shared database
 unordered_map<string, string> database;
 
+// Mutex for protecting shared database
+mutex databaseMutex;
+
+// Convert command to uppercase
 string toUpper(string command)
 {
     transform(command.begin(), command.end(),
-              command.begin(), ::toupper);
+              command.begin(),
+              [](unsigned char c)
+              {
+                  return static_cast<char>(toupper(c));
+              });
 
     return command;
 }
 
+// Process database commands
 string processCommand(string input)
 {
     stringstream ss(input);
@@ -46,7 +62,10 @@ string processCommand(string input)
 
         value = value.substr(start);
 
-        database[key] = value;
+        {
+            lock_guard<mutex> lock(databaseMutex);
+            database[key] = value;
+        }
 
         return "OK";
     }
@@ -55,6 +74,8 @@ string processCommand(string input)
     {
         if (!(ss >> key))
             return "Error: Key is missing.";
+
+        lock_guard<mutex> lock(databaseMutex);
 
         auto it = database.find(key);
 
@@ -69,6 +90,8 @@ string processCommand(string input)
         if (!(ss >> key))
             return "Error: Key is missing.";
 
+        lock_guard<mutex> lock(databaseMutex);
+
         return to_string(database.erase(key));
     }
 
@@ -76,6 +99,83 @@ string processCommand(string input)
     {
         return "Error: Unknown command.";
     }
+}
+
+// Send the complete response to a client
+bool sendResponse(SOCKET clientSocket, const string& response)
+{
+    size_t totalSent = 0;
+
+    while (totalSent < response.size())
+    {
+        int bytesSent = send(
+            clientSocket,
+            response.c_str() + totalSent,
+            static_cast<int>(response.size() - totalSent),
+            0
+        );
+
+        if (bytesSent == SOCKET_ERROR || bytesSent == 0)
+            return false;
+
+        totalSent += bytesSent;
+    }
+
+    return true;
+}
+
+// Handle an individual client
+void handleClient(SOCKET clientSocket)
+{
+    cout << "Client connected! Socket: "
+         << clientSocket << endl;
+
+    char buffer[1024];
+    string pendingData;
+
+    bool connected = true;
+
+    while (connected)
+    {
+        int bytesReceived = recv(
+            clientSocket,
+            buffer,
+            sizeof(buffer),
+            0
+        );
+
+        if (bytesReceived <= 0)
+            break;
+
+        pendingData.append(buffer, bytesReceived);
+
+        size_t newlinePosition;
+
+        while ((newlinePosition = pendingData.find('\n'))
+               != string::npos)
+        {
+            string command =
+                pendingData.substr(0, newlinePosition);
+
+            if (!command.empty() && command.back() == '\r')
+                command.pop_back();
+
+            pendingData.erase(0, newlinePosition + 1);
+
+            string response = processCommand(command) + "\n";
+
+            if (!sendResponse(clientSocket, response))
+            {
+                connected = false;
+                break;
+            }
+        }
+    }
+
+    cout << "Client disconnected. Socket: "
+         << clientSocket << endl;
+
+    closesocket(clientSocket);
 }
 
 int main()
@@ -106,7 +206,9 @@ int main()
     if (bind(serverSocket, (sockaddr*)&serverAddress,
              sizeof(serverAddress)) == SOCKET_ERROR)
     {
-        cout << "Bind failed: " << WSAGetLastError() << endl;
+        cout << "Bind failed: "
+             << WSAGetLastError() << endl;
+
         closesocket(serverSocket);
         WSACleanup();
         return 1;
@@ -115,6 +217,7 @@ int main()
     if (listen(serverSocket, SOMAXCONN) == SOCKET_ERROR)
     {
         cout << "Listen failed!" << endl;
+
         closesocket(serverSocket);
         WSACleanup();
         return 1;
@@ -123,61 +226,40 @@ int main()
     cout << "Mini Redis TCP Server started!" << endl;
     cout << "Listening on 127.0.0.1:6379" << endl;
 
-    SOCKET clientSocket = accept(serverSocket, nullptr, nullptr);
-
-    if (clientSocket == INVALID_SOCKET)
-    {
-        cout << "Accept failed!" << endl;
-        closesocket(serverSocket);
-        WSACleanup();
-        return 1;
-    }
-
-    cout << "Client connected!" << endl;
-
-    char buffer[1024];
-    string pendingData;
-
+    // Continuously accept new clients
     while (true)
     {
-        int bytesReceived = recv(clientSocket, buffer,
-                                 sizeof(buffer), 0);
+        SOCKET clientSocket = accept(
+            serverSocket,
+            nullptr,
+            nullptr
+        );
 
-        if (bytesReceived <= 0)
-            break;
-
-        pendingData.append(buffer, bytesReceived);
-
-        size_t newlinePosition;
-
-        while ((newlinePosition = pendingData.find('\n'))
-               != string::npos)
+        if (clientSocket == INVALID_SOCKET)
         {
-            string command = pendingData.substr(0, newlinePosition);
-
-            if (!command.empty() && command.back() == '\r')
-                command.pop_back();
-
-            pendingData.erase(0, newlinePosition + 1);
-
-            string response = processCommand(command) + "\n";
-
-            int bytesSent = send(clientSocket, response.c_str(),
-                                 static_cast<int>(response.size()), 0);
-
-            if (bytesSent == SOCKET_ERROR)
-                break;
+            cout << "Accept failed: "
+                 << WSAGetLastError() << endl;
+            continue;
         }
 
-        if (WSAGetLastError() != 0)
-            break;
+        // Create a separate thread for this client
+        try
+        {
+            thread clientThread(handleClient, clientSocket);
+
+            // Allow the client thread to run independently
+            clientThread.detach();
+        }
+        catch (const system_error& e)
+        {
+            cout << "Thread creation failed: "
+                 << e.what() << endl;
+
+            closesocket(clientSocket);
+        }
     }
 
-    cout << "Client disconnected." << endl;
-
-    closesocket(clientSocket);
     closesocket(serverSocket);
-
     WSACleanup();
 
     return 0;
